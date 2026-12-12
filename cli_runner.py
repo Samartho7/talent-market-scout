@@ -1,32 +1,69 @@
-from app.config import get_llm
-from app.tools.adzuna_tool import search_adzuna_jobs
+import uuid
+from langgraph.types import Command
+from app.graph.workflow import build_graph
 
 
-def test_stage_1():
-    llm = get_llm()
+def run_interactive(request_text: str):
+    print("\n" + "=" * 65)
+    print(f"NEW RUN | REQUEST: {request_text}")
+    print("=" * 65)
 
-    # 1. Bind the tool to the LLM so the model knows it exists
-    llm_with_tools = llm.bind_tools([search_adzuna_jobs])
+    app = build_graph()
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
 
-    prompt = (
-        "You are a talent market scout. Find live job postings for a "
-        "Mid-level Data Analyst in Bangalore, India using your search tool."
-    )
+    # Initial invocation
+    state = app.invoke({"raw_request": request_text}, config=config)
 
-    # 2. Ask the LLM — it will NOT return text; it will return a tool_call request
-    ai_response = llm_with_tools.invoke(prompt)
-    print("LLM Tool Calls Requested:", ai_response.tool_calls)
+    # Loop while the graph is paused at an interrupt()
+    while state.get("__interrupt__"):
+        payload = state["__interrupt__"][0].value
+        pause_type = payload.get("pause_type")
 
-    # 3. Execute the requested tool call
-    if ai_response.tool_calls:
-        first_call = ai_response.tool_calls[0]
-        tool_result = search_adzuna_jobs.invoke(first_call["args"])
-        print(f"\nTotal matching jobs on Adzuna: {tool_result.get('total_available')}")
-        print(f"Fetched in this batch: {tool_result.get('fetched_count')}")
-        if tool_result.get("postings"):
-            sample = tool_result["postings"][0]
-            print("Sample Job:", sample["title"], "| Company:", sample["company"], "| Salary Min:", sample["salary_min"])
+        if pause_type == "clarification":
+            print("\n[PAUSE #1 - CLARIFICATION NEEDED]")
+            print(payload["message"])
+            answers = {}
+            for idx, question in enumerate(payload["questions"], start=1):
+                ans = input(f"  Q{idx}: {question}\n  Your answer: ").strip()
+                answers[question] = ans
+            state = app.invoke(Command(resume=answers), config=config)
+
+        elif pause_type == "plan_approval":
+            plan = payload["proposed_plan"]
+            print("\n[PAUSE #2 - APPROVE OR EDIT SEARCH PLAN]")
+            print(f"  Queries     : {plan['queries']}")
+            print(f"  Location    : {plan['location']}")
+            print(f"  Lookback    : {plan['max_days_old']} days")
+            choice = input("  Press Enter to approve, or type 'edit' to customize: ").strip().lower()
+
+            if choice == "edit":
+                raw_q = input("  New queries (comma-separated, or blank to keep): ").strip()
+                new_loc = input("  New location (or blank to keep): ").strip()
+                new_days = input("  New lookback days (30/60/90, or blank to keep): ").strip()
+
+                edits = {}
+                if raw_q:
+                    edits["queries"] = [q.strip() for q in raw_q.split(",") if q.strip()]
+                if new_loc:
+                    edits["location"] = new_loc
+                if new_days.isdigit():
+                    edits["max_days_old"] = int(new_days)
+
+                state = app.invoke(Command(resume=edits), config=config)
+            else:
+                state = app.invoke(Command(resume={"approved": True}), config=config)
+
+    print("\n[RUN COMPLETE]")
+    print(f"Final Role: {state['role']} | Location: {state['location']} ({state['country_code']})")
+    print(f"Retries Used: {state['retry_count']} | Raw Postings Collected: {len(state['postings'])}")
+    print("Run Notes:")
+    for note in state["run_notes"]:
+        print(f"  - {note}")
 
 
 if __name__ == "__main__":
-    test_stage_1()
+    # Test 1: Clear request (skips Pause #1, triggers Pause #2 plan approval)
+    run_interactive("Mid-level Data Analyst in Bangalore")
+
+    # Test 2: Ambiguous request (triggers Pause #1 clarification AND Pause #2 plan approval)
+    run_interactive("Engineer in Texas")
