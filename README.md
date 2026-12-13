@@ -1,5 +1,8 @@
 # Talent Market Scout Agent
 
+**Live Demo:** [Try Talent Market Scout Agent](https://talent-market-scout-m5u9psxgbvcnwrxzzl9fnd.streamlit.app/)
+
+
 An evidence-backed talent-market research agent that turns a natural-language hiring request into a structured market brief. It uses **LangGraph** to coordinate the workflow, **LangChain** for tool integration, and the **Adzuna Jobs API** to collect live job-posting data.
 
 The agent keeps a recruiter in control at key decision points: it asks for missing hiring details, presents a search plan for approval, and only then starts the external job search. The final report is validated with Pydantic and delivered in both **JSON** and **Markdown** formats.
