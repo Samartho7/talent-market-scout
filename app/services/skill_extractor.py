@@ -1,6 +1,7 @@
 from collections import Counter
+import time
 from pydantic import BaseModel, Field
-from app.config import get_llm
+from app.config import get_structured_llm, invoke_with_backoff
 
 BATCH_SIZE = 40
 
@@ -25,6 +26,10 @@ SKILL_ALIASES = {
     "node.js": "Node.js",
     "solidworks": "SolidWorks",
     "autocad": "AutoCAD",
+    "ai": "Artificial Intelligence",
+    "artificial intelligence": "Artificial Intelligence",
+    "ml": "Machine Learning",
+    "machine learning": "Machine Learning",
     "c++": "C++",
     "c#": "C#",
 }
@@ -37,7 +42,7 @@ class PostingSkillRecord(BaseModel):
     )
     skills: list[str] = Field(
         default_factory=list,
-        description="Canonical technical/domain skills mentioned in this posting (e.g., 'SQL', 'Python', 'PostgreSQL', 'SolidWorks')."
+        description="Canonical technical/domain skills mentioned in this posting."
     )
 
 
@@ -49,16 +54,13 @@ def _canonicalize_skill(raw_skill: str) -> str:
     cleaned = raw_skill.strip()
     if not cleaned:
         return ""
-    lowered = cleaned.lower()
-    if lowered in SKILL_ALIASES:
-        return SKILL_ALIASES[lowered]
-    return cleaned
+    return SKILL_ALIASES.get(cleaned.lower(), cleaned)
 
 
 def extract_skills_in_batches(postings: list[dict], target_role: str) -> dict:
     """
-    Splits postings into batches of 40, extracts normalized skills per posting via structured LLM output,
-    counts each skill at most once per posting, and aggregates across all batches.
+    Splits postings into batches of 40, extracts normalized skills per posting via structured LLM output
+    with model fallbacks, counts each skill at most once per posting, and aggregates across batches.
     """
     if not postings:
         return {
@@ -68,14 +70,16 @@ def extract_skills_in_batches(postings: list[dict], target_role: str) -> dict:
             "top_skills": [],
         }
 
-    llm = get_llm()
-    structured_llm = llm.with_structured_output(BatchSkillExtraction)
+    structured_llm = get_structured_llm(BatchSkillExtraction, prefer_fast=True)
 
     skill_posting_counts: Counter = Counter()
     relevant_indices: set[int] = set()
     batches_processed = 0
 
     for start in range(0, len(postings), BATCH_SIZE):
+        if batches_processed > 0:
+            time.sleep(0.3)  # Gentle pacing between batches
+
         batch = postings[start : start + BATCH_SIZE]
         batches_processed += 1
 
@@ -93,18 +97,17 @@ def extract_skills_in_batches(postings: list[dict], target_role: str) -> dict:
             "1. Set `is_relevant=True` if the role fits or is closely adjacent to the target role; False only if clearly unrelated.\n"
             "2. Extract concrete tools, languages, software, frameworks, or domain skills mentioned.\n"
             "3. Normalize spelling variants to standard names (e.g., 'Postgres' -> 'PostgreSQL', 'PowerBI' -> 'Power BI', "
-            "'MS Excel' -> 'Excel', 'Solidworks' -> 'SolidWorks').\n"
+            "'MS Excel' -> 'Excel', 'AI' -> 'Artificial Intelligence').\n"
             "4. Do NOT invent skills that are not mentioned in the title or snippet.\n\n"
             "POSTINGS:\n" + "\n".join(compact_items)
         )
 
         try:
-            result: BatchSkillExtraction = structured_llm.invoke(prompt)
+            result: BatchSkillExtraction = invoke_with_backoff(structured_llm, prompt)
             for rec in result.records:
                 if not rec.is_relevant:
                     continue
                 relevant_indices.add(rec.posting_index)
-                # Count each canonical skill at most ONCE per posting
                 unique_skills_in_post = {
                     _canonicalize_skill(s)
                     for s in rec.skills
@@ -113,7 +116,6 @@ def extract_skills_in_batches(postings: list[dict], target_role: str) -> dict:
                 for skill in unique_skills_in_post:
                     skill_posting_counts[skill] += 1
         except Exception:
-            # Graceful fallback if a single batch fails: mark batch postings relevant with 0 extracted skills
             for offset in range(len(batch)):
                 relevant_indices.add(start + offset)
 

@@ -1,11 +1,13 @@
+import time
 from pydantic import BaseModel, Field
 from langgraph.types import interrupt
-from app.config import get_llm
+from app.config import get_structured_llm, get_tool_llm, invoke_with_backoff
 from app.graph.state import AgentState
 from app.tools.adzuna_tool import search_adzuna_jobs
 from app.services.deduplicator import deduplicate_postings
 from app.services.salary_analyzer import analyze_demand_and_compensation
 from app.services.skill_extractor import extract_skills_in_batches
+from app.schemas.brief import MarketBrief, render_brief_markdown
 
 MIN_POSTINGS_THRESHOLD = 15
 MAX_RETRIES = 2
@@ -49,8 +51,7 @@ class SearchPlanSchema(BaseModel):
 
 def intake_node(state: AgentState) -> dict:
     """Parses raw hiring request into structured state and evaluates ambiguity."""
-    llm = get_llm()
-    structured_llm = llm.with_structured_output(IntakeDecision)
+    structured_llm = get_structured_llm(IntakeDecision)
 
     prompt = (
         "Analyze this hiring request for a Talent Market Scout agent:\n"
@@ -61,7 +62,7 @@ def intake_node(state: AgentState) -> dict:
         "or city-level market drastically changes pay and skills. Ask 1-3 short, targeted questions."
     )
 
-    decision: IntakeDecision = structured_llm.invoke(prompt)
+    decision: IntakeDecision = invoke_with_backoff(structured_llm, prompt)
 
     notes = list(state.get("run_notes", []))
     notes.append(f"Intake evaluation: {decision.reasoning}")
@@ -88,14 +89,12 @@ def clarify_node(state: AgentState) -> dict:
     """PAUSE #1 (HITL): Pauses execution via interrupt() to collect answers to clarifying questions."""
     questions = state.get("clarification_questions", [])
 
-    # Execution pauses here and returns this payload to the caller
     user_response = interrupt({
         "pause_type": "clarification",
         "message": "The hiring request is ambiguous. Please answer these clarifying questions:",
         "questions": questions,
     })
 
-    # Normalize user response whether passed as a dict or free-text string
     if isinstance(user_response, dict):
         answers = {str(k): str(v) for k, v in user_response.items()}
     else:
@@ -113,8 +112,7 @@ def clarify_node(state: AgentState) -> dict:
 
 def plan_search_node(state: AgentState) -> dict:
     """Generates title variants and search parameters, incorporating any user clarifications."""
-    llm = get_llm()
-    structured_llm = llm.with_structured_output(SearchPlanSchema)
+    structured_llm = get_structured_llm(SearchPlanSchema)
 
     prompt = (
         f"Create an initial job search plan for:\n"
@@ -128,7 +126,7 @@ def plan_search_node(state: AgentState) -> dict:
         "2. Provide 2-3 clean job title variants that match real Adzuna listings."
     )
 
-    plan: SearchPlanSchema = structured_llm.invoke(prompt)
+    plan: SearchPlanSchema = invoke_with_backoff(structured_llm, prompt)
     search_plan_dict = {
         "queries": plan.queries[:3],
         "location": plan.refined_location,
@@ -155,7 +153,6 @@ def approve_plan_node(state: AgentState) -> dict:
     """PAUSE #2 (HITL): Lets the user approve or edit the search plan before external API calls run."""
     current_plan = dict(state["search_plan"])
 
-    # Execution pauses here and presents the proposed plan to the user
     user_decision = interrupt({
         "pause_type": "plan_approval",
         "message": "Review the proposed search plan before fetching live postings from Adzuna:",
@@ -165,7 +162,6 @@ def approve_plan_node(state: AgentState) -> dict:
     notes = list(state.get("run_notes", []))
     updated_location = state["location"]
 
-    # Check if user submitted edits (dict with queries, location, or max_days_old)
     if isinstance(user_decision, dict) and any(
         k in user_decision for k in ("queries", "location", "max_days_old")
     ):
@@ -193,9 +189,8 @@ def approve_plan_node(state: AgentState) -> dict:
 
 
 def fetch_jobs_node(state: AgentState) -> dict:
-    """Uses LangChain tool calling (@tool) to fetch live job postings from Adzuna."""
-    llm = get_llm()
-    llm_with_tools = llm.bind_tools([search_adzuna_jobs])
+    """Uses LangChain tool calling (@tool) with model fallbacks to fetch live job postings from Adzuna."""
+    llm_with_tools = get_tool_llm([search_adzuna_jobs])
 
     plan = state["search_plan"]
     queries = plan.get("queries", [state["role"]])[:3]
@@ -210,7 +205,7 @@ def fetch_jobs_node(state: AgentState) -> dict:
         "- page: 1"
     )
 
-    ai_response = llm_with_tools.invoke(prompt)
+    ai_response = invoke_with_backoff(llm_with_tools, prompt)
 
     accumulated_postings = list(state.get("postings", []))
     total_available = state.get("total_available", 0)
@@ -228,7 +223,9 @@ def fetch_jobs_node(state: AgentState) -> dict:
             accumulated_postings.extend(fallback["postings"])
             total_available = max(total_available, fallback.get("total_available", 0))
     else:
-        for call in ai_response.tool_calls[:3]:
+        for idx, call in enumerate(ai_response.tool_calls[:3]):
+            if idx > 0:
+                time.sleep(0.35)  # Gentle pacing to avoid Adzuna per-second bursts
             result = search_adzuna_jobs.invoke(call["args"])
             if "error" in result:
                 notes.append(f"API warning for '{call['args'].get('role_query')}': {result['error']}")
@@ -246,8 +243,7 @@ def fetch_jobs_node(state: AgentState) -> dict:
 
 def broaden_search_node(state: AgentState) -> dict:
     """Widens queries and date window automatically when fewer than 15 postings are found (max 2x)."""
-    llm = get_llm()
-    structured_llm = llm.with_structured_output(SearchPlanSchema)
+    structured_llm = get_structured_llm(SearchPlanSchema)
 
     next_retry = state.get("retry_count", 0) + 1
     new_days = 60 if next_retry == 1 else 90
@@ -261,7 +257,7 @@ def broaden_search_node(state: AgentState) -> dict:
         f"(e.g., drop seniority prefixes or use adjacent standard titles) with max_days_old={new_days}."
     )
 
-    broader_plan: SearchPlanSchema = structured_llm.invoke(prompt)
+    broader_plan: SearchPlanSchema = invoke_with_backoff(structured_llm, prompt)
     broader_dict = {
         "queries": broader_plan.queries[:3],
         "location": broader_plan.refined_location,
@@ -304,7 +300,6 @@ def analyze_market_node(state: AgentState) -> dict:
     relevant_count = skills_data["relevant_postings_count"]
     retries = state.get("retry_count", 0)
 
-    # Objective confidence thresholds (justified in README & write-up)
     if relevant_count >= 30 and retries == 0:
         overall_confidence = "High"
     elif relevant_count >= 15:
@@ -341,4 +336,63 @@ def analyze_market_node(state: AgentState) -> dict:
         "postings": unique_postings,
         "analysis": analysis_result,
         "run_notes": notes,
+    }
+
+
+def generate_brief_node(state: AgentState) -> dict:
+    """Produces the final Pydantic-validated MarketBrief in both JSON and Markdown."""
+    structured_llm = get_structured_llm(MarketBrief)
+
+    analysis = state["analysis"]
+    demand = analysis["demand"]
+    comp = analysis["compensation"]
+    skills = analysis["skills"]
+
+    prompt = (
+        "You are a senior Talent Intelligence Advisor at Joveo generating an evidence-backed Market Brief.\n"
+        "Use ONLY the verified numbers below—do NOT invent statistics.\n\n"
+        f"TARGET ROLE: {state['role']} (Seniority: {state.get('seniority', 'Unspecified')}, "
+        f"Work Mode: {state.get('work_mode', 'Unspecified')})\n"
+        f"LOCATION: {state['location']} | CURRENCY: {state['currency']}\n"
+        f"CLARIFICATIONS: {state.get('clarification_answers', {})}\n\n"
+        f"VERIFIED METRICS:\n"
+        f"- Unique postings analyzed: {analysis['unique_postings_count']} "
+        f"(Relevant to role: {skills['relevant_postings_count']}, Duplicates removed: {analysis['duplicates_removed']})\n"
+        f"- Total open market count on Adzuna: {analysis['total_market_available']}\n"
+        f"- Recency: {demand['posted_last_7_days']} posted in last 7 days; {demand['posted_last_30_days']} in last 30 days\n"
+        f"- Top employers: {demand['top_employers']}\n"
+        f"- Compensation ({comp['currency']} annual): {comp['disclosed_count']} of {analysis['unique_postings_count']} "
+        f"postings had salary figures ({comp['disclosure_rate_pct']}%), of which {comp['predicted_salary_count']} "
+        f"were Adzuna-predicted estimates.\n"
+        f"- Salary distribution: Min={comp['min']}, 25th_pct={comp['p25']}, Median={comp['formatted_median']}, "
+        f"75th_pct={comp['p75']}, Middle_50%={comp['formatted_middle_50']}, Max={comp['max']}\n"
+        f"- Top extracted skills (counted once per posting): {skills['top_skills']}\n"
+        f"- Execution log / run notes: {state.get('run_notes', [])}\n\n"
+        "STRICT RULES:\n"
+        "1. Every insight MUST set `supporting_postings_count` to the exact relevant sample size "
+        "(e.g., use `disclosed_count` for salary insights, `relevant_postings_count` for demand/skill insights).\n"
+        "2. Confidence tag rules:\n"
+        "   - 'High': >= 30 direct (non-predicted) observations.\n"
+        "   - 'Medium': 15–29 observations, OR >= 30 observations where salaries rely on Adzuna predicted estimates.\n"
+        "   - 'Low': < 15 observations (e.g., if only 11 postings disclosed salary, the Compensation insight MUST be 'Low').\n"
+        "3. Hiring outlook must be exactly one of 'Favourable', 'Competitive', or 'Hard to fill' with a one-line reason.\n"
+        "4. In `run_notes.assumptions_and_caveats`, explicitly note Adzuna snippet truncation (~500 chars) and any "
+        "salary disclosure or broadening retry caveats."
+    )
+
+    try:
+        brief: MarketBrief = invoke_with_backoff(structured_llm, prompt)
+    except Exception as first_err:
+        retry_prompt = (
+            f"{prompt}\n\nPREVIOUS OUTPUT FAILED VALIDATION ({first_err}). "
+            "Ensure all required fields, types, and Literal values strictly match the schema."
+        )
+        brief = invoke_with_backoff(structured_llm, retry_prompt)
+
+    brief_json = brief.model_dump()
+    brief_md = render_brief_markdown(brief)
+
+    return {
+        "final_brief_json": brief_json,
+        "final_brief_md": brief_md,
     }

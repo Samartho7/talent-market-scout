@@ -1,20 +1,20 @@
+import json
+import os
 import uuid
 from langgraph.types import Command
 from app.graph.workflow import build_graph
 
 
-def run_interactive(request_text: str):
+def run_and_save_sample(request_text: str, sample_prefix: str):
     print("\n" + "=" * 65)
-    print(f"NEW RUN | REQUEST: {request_text}")
+    print(f"RUNNING SCENARIO: {request_text}")
     print("=" * 65)
 
     app = build_graph()
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}
 
-    # Initial invocation
     state = app.invoke({"raw_request": request_text}, config=config)
 
-    # Loop while the graph is paused at an interrupt()
     while state.get("__interrupt__"):
         payload = state["__interrupt__"][0].value
         pause_type = payload.get("pause_type")
@@ -53,27 +53,28 @@ def run_interactive(request_text: str):
             else:
                 state = app.invoke(Command(resume={"approved": True}), config=config)
 
-    analysis = state.get("analysis", {})
-    demand = analysis.get("demand", {})
-    comp = analysis.get("compensation", {})
-    skills = analysis.get("skills", {})
+    os.makedirs("samples", exist_ok=True)
+    json_path = os.path.join("samples", f"{sample_prefix}.json")
+    md_path = os.path.join("samples", f"{sample_prefix}.md")
 
-    print("\n[MARKET ANALYSIS SUMMARY]")
-    print(f"Unique Postings   : {analysis.get('unique_postings_count')} (removed {analysis.get('duplicates_removed')} duplicates)")
-    print(f"Relevant Postings : {skills.get('relevant_postings_count')} | Confidence: {analysis.get('overall_confidence')}")
-    print(f"Recent (7d / 30d) : {demand.get('posted_last_7_days')} / {demand.get('posted_last_30_days')}")
-    print(f"Top Employers     : {demand.get('top_employers')}")
-    print(f"Salary Disclosed  : {comp.get('disclosed_count')}/{analysis.get('unique_postings_count')} ({comp.get('disclosure_rate_pct')}%)")
-    print(f"Median Salary     : {comp.get('formatted_median')}")
-    print(f"Middle 50% (IQR)  : {comp.get('formatted_middle_50')}")
-    print("Top Skills        :")
-    for s in skills.get("top_skills", [])[:7]:
-        print(f"  - {s['skill']}: {s['posting_count']} postings ({s['share_pct']}%)")
+    sample_payload = {
+        "raw_request": request_text,
+        "clarification_questions": state.get("clarification_questions", []),
+        "clarification_answers": state.get("clarification_answers", {}),
+        "final_search_plan": state.get("search_plan", {}),
+        "market_brief": state["final_brief_json"],
+    }
+
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(sample_payload, f, indent=2, ensure_ascii=False)
+
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(state["final_brief_md"])
+
+    print("\n" + state["final_brief_md"])
+    print(f"\nSaved sample outputs -> {json_path} and {md_path}")
 
 
 if __name__ == "__main__":
-    # Test 1: Clear request (skips Pause #1, triggers Pause #2 plan approval)
-    run_interactive("Mid-level Data Analyst in Bangalore")
-
-    # Test 2: Ambiguous request (triggers Pause #1 clarification AND Pause #2 plan approval)
-    run_interactive("Engineer in Texas")
+    run_and_save_sample("Data Analyst, Bangalore", "clear_request_data_analyst_bangalore")
+    run_and_save_sample("Engineer, Texas", "ambiguous_request_engineer_texas")

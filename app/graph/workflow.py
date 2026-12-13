@@ -11,6 +11,7 @@ from app.graph.nodes import (
     fetch_jobs_node,
     broaden_search_node,
     analyze_market_node,
+    generate_brief_node,
 )
 
 
@@ -44,6 +45,7 @@ def build_graph(checkpointer=None):
     graph.add_node("fetch_jobs", fetch_jobs_node)
     graph.add_node("broaden_search", broaden_search_node)
     graph.add_node("analyze_market", analyze_market_node)
+    graph.add_node("generate_brief", generate_brief_node)
 
     graph.add_edge(START, "intake")
     graph.add_conditional_edges(
@@ -60,6 +62,7 @@ def build_graph(checkpointer=None):
         {"broaden_search": "broaden_search", "analyze_market": "analyze_market"},
     )
     graph.add_edge("broaden_search", "fetch_jobs")
-    graph.add_edge("analyze_market", END)
+    graph.add_edge("analyze_market", "generate_brief")
+    graph.add_edge("generate_brief", END)
 
     return graph.compile(checkpointer=checkpointer)
