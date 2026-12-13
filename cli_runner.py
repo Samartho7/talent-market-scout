@@ -53,12 +53,22 @@ def run_interactive(request_text: str):
             else:
                 state = app.invoke(Command(resume={"approved": True}), config=config)
 
-    print("\n[RUN COMPLETE]")
-    print(f"Final Role: {state['role']} | Location: {state['location']} ({state['country_code']})")
-    print(f"Retries Used: {state['retry_count']} | Raw Postings Collected: {len(state['postings'])}")
-    print("Run Notes:")
-    for note in state["run_notes"]:
-        print(f"  - {note}")
+    analysis = state.get("analysis", {})
+    demand = analysis.get("demand", {})
+    comp = analysis.get("compensation", {})
+    skills = analysis.get("skills", {})
+
+    print("\n[MARKET ANALYSIS SUMMARY]")
+    print(f"Unique Postings   : {analysis.get('unique_postings_count')} (removed {analysis.get('duplicates_removed')} duplicates)")
+    print(f"Relevant Postings : {skills.get('relevant_postings_count')} | Confidence: {analysis.get('overall_confidence')}")
+    print(f"Recent (7d / 30d) : {demand.get('posted_last_7_days')} / {demand.get('posted_last_30_days')}")
+    print(f"Top Employers     : {demand.get('top_employers')}")
+    print(f"Salary Disclosed  : {comp.get('disclosed_count')}/{analysis.get('unique_postings_count')} ({comp.get('disclosure_rate_pct')}%)")
+    print(f"Median Salary     : {comp.get('formatted_median')}")
+    print(f"Middle 50% (IQR)  : {comp.get('formatted_middle_50')}")
+    print("Top Skills        :")
+    for s in skills.get("top_skills", [])[:7]:
+        print(f"  - {s['skill']}: {s['posting_count']} postings ({s['share_pct']}%)")
 
 
 if __name__ == "__main__":

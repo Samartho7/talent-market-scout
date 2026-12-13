@@ -3,6 +3,9 @@ from langgraph.types import interrupt
 from app.config import get_llm
 from app.graph.state import AgentState
 from app.tools.adzuna_tool import search_adzuna_jobs
+from app.services.deduplicator import deduplicate_postings
+from app.services.salary_analyzer import analyze_demand_and_compensation
+from app.services.skill_extractor import extract_skills_in_batches
 
 MIN_POSTINGS_THRESHOLD = 15
 MAX_RETRIES = 2
@@ -279,12 +282,63 @@ def broaden_search_node(state: AgentState) -> dict:
     }
 
 
-def analyze_preview_node(state: AgentState) -> dict:
-    """Stage 2 endpoint preview (replaced by full analysis & brief in Stages 3 & 4)."""
+def analyze_market_node(state: AgentState) -> dict:
+    """
+    Deduplicates collected postings, computes deterministic demand & compensation metrics,
+    extracts canonical skills in batches, and assigns an evidence-based confidence level.
+    """
+    raw_postings = state.get("postings", [])
+    unique_postings, duplicates_removed = deduplicate_postings(raw_postings)
+
+    demand_comp = analyze_demand_and_compensation(
+        postings=unique_postings,
+        currency=state.get("currency", "USD"),
+        country_code=state.get("country_code", "us"),
+    )
+
+    skills_data = extract_skills_in_batches(
+        postings=unique_postings,
+        target_role=state["role"],
+    )
+
+    relevant_count = skills_data["relevant_postings_count"]
+    retries = state.get("retry_count", 0)
+
+    # Objective confidence thresholds (justified in README & write-up)
+    if relevant_count >= 30 and retries == 0:
+        overall_confidence = "High"
+    elif relevant_count >= 15:
+        overall_confidence = "Medium"
+    else:
+        overall_confidence = "Low"
+
+    analysis_result = {
+        "raw_fetched_count": len(raw_postings),
+        "duplicates_removed": duplicates_removed,
+        "unique_postings_count": len(unique_postings),
+        "total_market_available": state.get("total_available", len(unique_postings)),
+        "overall_confidence": overall_confidence,
+        **demand_comp,
+        "skills": skills_data,
+    }
+
     notes = list(state.get("run_notes", []))
-    if len(state.get("postings", [])) < MIN_POSTINGS_THRESHOLD:
+    notes.append(
+        f"Deduplication: {len(raw_postings)} raw -> {len(unique_postings)} unique postings "
+        f"({duplicates_removed} duplicates removed)."
+    )
+    notes.append(
+        f"Market analysis complete across {skills_data['batches_processed']} batch(es): "
+        f"{relevant_count} relevant postings, {demand_comp['compensation']['disclosed_count']} with salary data, "
+        f"confidence={overall_confidence}."
+    )
+    if len(unique_postings) < MIN_POSTINGS_THRESHOLD:
         notes.append(
-            f"Low-volume caveat: Only {len(state.get('postings', []))} postings found after "
-            f"{state.get('retry_count', 0)} retry attempt(s)."
+            f"Low-volume caveat: Only {len(unique_postings)} unique postings found after {retries} retry attempt(s)."
         )
-    return {"run_notes": notes}
+
+    return {
+        "postings": unique_postings,
+        "analysis": analysis_result,
+        "run_notes": notes,
+    }

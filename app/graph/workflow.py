@@ -10,7 +10,7 @@ from app.graph.nodes import (
     approve_plan_node,
     fetch_jobs_node,
     broaden_search_node,
-    analyze_preview_node,
+    analyze_market_node,
 )
 
 
@@ -28,7 +28,7 @@ def route_after_fetch(state: AgentState) -> str:
 
     if count < MIN_POSTINGS_THRESHOLD and retries < MAX_RETRIES:
         return "broaden_search"
-    return "analyze_preview"
+    return "analyze_market"
 
 
 def build_graph(checkpointer=None):
@@ -37,16 +37,14 @@ def build_graph(checkpointer=None):
 
     graph = StateGraph(AgentState)
 
-    # Register nodes
     graph.add_node("intake", intake_node)
     graph.add_node("clarify", clarify_node)
     graph.add_node("plan_search", plan_search_node)
     graph.add_node("approve_plan", approve_plan_node)
     graph.add_node("fetch_jobs", fetch_jobs_node)
     graph.add_node("broaden_search", broaden_search_node)
-    graph.add_node("analyze_preview", analyze_preview_node)
+    graph.add_node("analyze_market", analyze_market_node)
 
-    # Wire edges
     graph.add_edge(START, "intake")
     graph.add_conditional_edges(
         "intake",
@@ -59,9 +57,9 @@ def build_graph(checkpointer=None):
     graph.add_conditional_edges(
         "fetch_jobs",
         route_after_fetch,
-        {"broaden_search": "broaden_search", "analyze_preview": "analyze_preview"},
+        {"broaden_search": "broaden_search", "analyze_market": "analyze_market"},
     )
     graph.add_edge("broaden_search", "fetch_jobs")
-    graph.add_edge("analyze_preview", END)
+    graph.add_edge("analyze_market", END)
 
     return graph.compile(checkpointer=checkpointer)
