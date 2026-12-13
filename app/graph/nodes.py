@@ -531,6 +531,11 @@ def generate_brief_node(state: AgentState) -> dict:
         )
         brief = invoke_with_backoff(structured_llm, retry_prompt)
 
+    # Anchor verified state fields so LLM generation cannot alter or corrupt them
+    brief.role = state["role"]
+    brief.location = state["location"]
+    brief.currency = state["currency"]
+    
     brief_json = brief.model_dump()
     brief_md = render_brief_markdown(brief)
 

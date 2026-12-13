@@ -42,9 +42,9 @@ class RunNotesSection(BaseModel):
 
 
 class MarketBrief(BaseModel):
-    role: str
-    location: str
-    currency: str
+    role: str = Field(description="Clean target job title only (e.g., 'Backend Engineer'), without seniority or parenthetical notes.")
+    location: str = Field(description="Target city or market name only (e.g., 'Delhi NCR').")
+    currency: str = Field(description="3-letter reporting currency code (e.g., 'INR', 'USD').")
     summary: str = Field(
         description="2-3 crisp sentences summarizing market demand, compensation, and hiring difficulty."
     )
