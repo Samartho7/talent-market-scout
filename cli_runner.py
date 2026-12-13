@@ -76,5 +76,11 @@ def run_and_save_sample(request_text: str, sample_prefix: str):
 
 
 if __name__ == "__main__":
-    run_and_save_sample("Data Analyst, Bangalore", "clear_request_data_analyst_bangalore")
-    run_and_save_sample("Engineer, Texas", "ambiguous_request_engineer_texas")
+    run_and_save_sample(
+        "Mid-level Data Analyst in Bangalore, Hybrid",
+        "clear_request_data_analyst_bangalore",
+    )
+    run_and_save_sample(
+        "Engineer, Texas",
+        "ambiguous_request_engineer_texas",
+    )

@@ -9,7 +9,27 @@ CURRENCY_SYMBOLS = {
     "GBP": "£",
     "CAD": "CA$",
     "AUD": "A$",
+    "EUR": "€",
 }
+
+# Approximate reference FX rates to USD for cross-currency reporting preferences
+TO_USD_RATES = {
+    "USD": 1.0,
+    "INR": 0.0118,
+    "GBP": 1.27,
+    "CAD": 0.72,
+    "AUD": 0.65,
+    "EUR": 1.08,
+}
+
+
+def convert_currency(amount: float, from_currency: str, to_currency: str) -> float:
+    src = from_currency.upper()
+    dst = to_currency.upper()
+    if src == dst or src not in TO_USD_RATES or dst not in TO_USD_RATES:
+        return amount
+    usd_val = amount * TO_USD_RATES[src]
+    return usd_val / TO_USD_RATES[dst]
 
 
 def format_annual_salary(amount: float | None, currency: str) -> str:
@@ -24,35 +44,29 @@ def format_annual_salary(amount: float | None, currency: str) -> str:
 
 
 def _annualize_salary(raw_value: float, country_code: str) -> tuple[float, bool]:
-    """
-    Normalizes hourly or monthly pay figures to annual equivalents.
-    Returns (annualized_amount, was_normalized).
-    """
+    """Normalizes hourly or monthly pay figures to annual equivalents."""
     code = country_code.lower()
     if code == "in":
-        # Monthly INR salaries (e.g., 35,000/month) -> annual
         if 0 < raw_value < 150_000:
             return raw_value * 12, True
         return raw_value, False
 
-    # US / UK / CA / AU heuristics
     if 0 < raw_value < 250:
-        # Hourly rate (e.g., $28/hr intern/contractor -> 40 hrs * 52 weeks)
         return raw_value * 2080, True
     if 250 <= raw_value < 15_000:
-        # Monthly salary -> annual
         return raw_value * 12, True
     return raw_value, False
 
 
 def analyze_demand_and_compensation(
     postings: list[dict],
-    currency: str,
+    local_currency: str,
+    target_currency: str,
     country_code: str,
 ) -> dict:
     """
     Deterministically computes demand volume, recency, top employers,
-    and compensation statistics (min, 25th pct, median, 75th pct, max).
+    and compensation statistics in target_currency.
     """
     total_count = len(postings)
     now = datetime.now(timezone.utc)
@@ -64,14 +78,13 @@ def analyze_demand_and_compensation(
     annual_midpoints: list[float] = []
     normalized_period_count = 0
     predicted_count = 0
+    converted = local_currency.upper() != target_currency.upper()
 
     for post in postings:
-        # 1. Employer frequency
         company = post.get("company", "").strip()
         if company and company.lower() != "unknown":
             employer_counts[company] += 1
 
-        # 2. Recency buckets
         created_str = post.get("created", "")
         if created_str:
             try:
@@ -84,21 +97,20 @@ def analyze_demand_and_compensation(
             except ValueError:
                 pass
 
-        # 3. Compensation extraction & annualization
         s_min = post.get("salary_min")
         s_max = post.get("salary_max")
         values = [float(v) for v in (s_min, s_max) if v is not None and float(v) > 0]
 
         if values:
             raw_mid = sum(values) / len(values)
-            annual_val, was_norm = _annualize_salary(raw_mid, country_code)
-            annual_midpoints.append(annual_val)
+            annual_local, was_norm = _annualize_salary(raw_mid, country_code)
+            annual_target = convert_currency(annual_local, local_currency, target_currency)
+            annual_midpoints.append(annual_target)
             if was_norm:
                 normalized_period_count += 1
             if str(post.get("salary_is_predicted", "0")) == "1":
                 predicted_count += 1
 
-    # Compute salary quantiles safely
     disclosed_count = len(annual_midpoints)
     disclosure_rate = round((disclosed_count / total_count) * 100, 1) if total_count else 0.0
 
@@ -128,12 +140,12 @@ def analyze_demand_and_compensation(
             "median": round(val, 2),
             "p75": round(val, 2),
             "max": round(val, 2),
-            "formatted_median": format_annual_salary(val, currency),
-            "formatted_middle_50": f"{format_annual_salary(val, currency)} (single observation)",
+            "formatted_median": format_annual_salary(val, target_currency),
+            "formatted_middle_50": f"{format_annual_salary(val, target_currency)} (single observation)",
         }
     else:
         sorted_vals = sorted(annual_midpoints)
-        quartiles = statistics.quantiles(sorted_vals, n=4)  # [Q1 (25th), Q2 (50th), Q3 (75th)]
+        quartiles = statistics.quantiles(sorted_vals, n=4)
         p25, median, p75 = quartiles[0], quartiles[1], quartiles[2]
         comp_stats = {
             "disclosed_count": disclosed_count,
@@ -145,9 +157,9 @@ def analyze_demand_and_compensation(
             "median": round(median, 2),
             "p75": round(p75, 2),
             "max": round(sorted_vals[-1], 2),
-            "formatted_median": format_annual_salary(median, currency),
+            "formatted_median": format_annual_salary(median, target_currency),
             "formatted_middle_50": (
-                f"{format_annual_salary(p25, currency)} – {format_annual_salary(p75, currency)}"
+                f"{format_annual_salary(p25, target_currency)} – {format_annual_salary(p75, target_currency)}"
             ),
         }
 
@@ -164,7 +176,9 @@ def analyze_demand_and_compensation(
             "top_employers": top_employers,
         },
         "compensation": {
-            "currency": currency,
+            "local_currency": local_currency.upper(),
+            "currency": target_currency.upper(),
+            "converted_from_local": converted,
             "period": "annual",
             **comp_stats,
         },
